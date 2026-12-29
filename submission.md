@@ -178,6 +178,28 @@ id  loan_id  old_due_date  new_due_date  extra_days  fine   renewed_date
 3   10       2026-12-26    2026-12-29    3           0      2026-12-22
 ```
 
+**Bổ sung chạy thật trên `init.sql` mới: gia hạn lần 1 (`200`) → lần 2 (`200`) → chặn lần 3 (`409`) trên phiếu `#5`:**
+
+```shell
+curl.exe -s -X POST "http://localhost:8080/api/loans/5/renew" -H "Content-Type: application/json" -d "{\"extraDays\":3}"
+curl.exe -s -X POST "http://localhost:8080/api/loans/5/renew" -H "Content-Type: application/json" -d "{\"extraDays\":2}"
+curl.exe -s -X POST "http://localhost:8080/api/loans/5/renew" -H "Content-Type: application/json" -d "{\"extraDays\":1}"
+```
+
+```text
+### 1st renewal on #5 (+3d -> 200)
+{"loan":{"id":5,"book":{"id":2,"title":"How to Win Friends and Influence People","author":"Dale Carnegie","price":86000,"dailyFine":3000},"member":{"id":1,"fullName":"Nguyen Thu Trang","points":40},"borrowDate":"2026-12-10","dueDate":"2026-12-27","status":"BORROWED","renewalCount":1,"renewedDays":3,"renewalFine":0,"lateFine":0,"damageFee":0,"pointsChange":0,"returnCondition":null,"returnedDate":null},"history":[{"id":1,"loanId":5,"oldDueDate":"2026-12-24","newDueDate":"2026-12-27","extraDays":3,"fine":0,"renewedDate":"2026-12-22"}],"fine":0}
+HTTP_STATUS:200
+
+### 2nd renewal on #5 (+2d -> 200)
+{"loan":{"id":5,"book":{"id":2,"title":"How to Win Friends and Influence People","author":"Dale Carnegie","price":86000,"dailyFine":3000},"member":{"id":1,"fullName":"Nguyen Thu Trang","points":40},"borrowDate":"2026-12-10","dueDate":"2026-12-29","status":"BORROWED","renewalCount":2,"renewedDays":5,"renewalFine":0,"lateFine":0,"damageFee":0,"pointsChange":0,"returnCondition":null,"returnedDate":null},"history":[{"id":1,"loanId":5,"oldDueDate":"2026-12-24","newDueDate":"2026-12-27","extraDays":3,"fine":0,"renewedDate":"2026-12-22"},{"id":2,"loanId":5,"oldDueDate":"2026-12-27","newDueDate":"2026-12-29","extraDays":2,"fine":0,"renewedDate":"2026-12-22"}],"fine":0}
+HTTP_STATUS:200
+
+### 3rd renewal on #5 (+1d -> 409)
+{"error":"Maximum renewal count (2) reached"}
+HTTP_STATUS:409
+```
+
 **Ca quá hạn 4–5 ngày và trần giá sách (chứng minh qua JUnit 5 chạy thật vì `init.sql` tại `2026-12-22` không có phiếu `BORROWED` quá hạn đúng 4–5 ngày):**
 
 ```text
@@ -279,8 +301,54 @@ GET /api/reports/members?from=2026-12-01
 HTTP_STATUS:400
 ```
 
-**Kiểm chứng giao diện thật (Playwright E2E + `ui_qa_probe.py` trên `init.sql` gốc):**
-- `e2e_verify.py`: `E2E_PASS=1`, `PAGE_ERRORS=0`, `SERVER_5XX=0`, `UNEXPECTED=0` (1 cảnh báo console `409 Conflict` duy nhất đến từ test chủ động tạo phiếu thứ 4 cho TV#1 đang giữ 3 phiếu). Đã kiểm trọn luồng: tìm `harry` (6), ` Clean Code ` (3), lọc kết hợp `BORROWED` + TV#3 + `harry` (#10), tạo phiếu mới (#21), nhận sách (#1), gia hạn #6 thêm 7 ngày (phạt `15.000 VND`, hạn mới `2026-12-29`), **F5 `page.reload()` mở lại lịch sử #6 dữ liệu MySQL vẫn còn nguyên**, trả #5 `MINOR_DAMAGE` (TV#1 cập nhật `35 điểm`), xem báo cáo `2026-12-01..2026-12-21` hiện đúng TV#3 `56.000 VND`.
+**Kiểm chứng Playwright E2E trên Google Chrome thật & Ảnh chụp màn hình (có thể chạy lại độc lập trên `init.sql` gốc):**
+
+- Tệp kịch bản kiểm thử đã đưa vào repo: `tests/e2e/verify_booknest.py`
+- Lệnh chạy lại (khi Backend đang chạy cổng `8080` và Frontend đang chạy cổng `5173` trên `init.sql` gốc):
+
+```shell
+python tests/e2e/verify_booknest.py
+```
+
+```text
+[PASS] 01 initial load: 20 loans, TODAY=2026-12-22
+[PASS] 02 section 4.1 search/filter: harry=6, ' Clean Code '=3, '   '=20, combined=#10
+[PASS] 03 section 4.1 pickup & limit: limit 409, created #21, pickup #1 OK, pickup #2 409
+[PASS] 04 section 4.2 renew & history reload: #6 fine 15.000 VND, #5 2nd OK & 3rd 409, persisted after reload
+[PASS] 05 section 4.3 returns: #5 MINOR_DAMAGE (17.200 VND, -5 pts), #7 (33.000, 0 pts floor), #8 (79.000 cap)
+[PASS] 06 section 4.3 member report: 4 members sorted ascending, TV#3=56.000 VND
+CHROME_CHANNEL=chrome
+SCREENSHOTS_COUNT=6
+  SAVED: docs/evidence/playwright/01-initial-loans.png
+  SAVED: docs/evidence/playwright/02-section-4-1-search-filter.png
+  SAVED: docs/evidence/playwright/03-section-4-1-pickup-and-limit.png
+  SAVED: docs/evidence/playwright/04-section-4-2-renew-history-reload.png
+  SAVED: docs/evidence/playwright/05-section-4-3-return-minor-damage.png
+  SAVED: docs/evidence/playwright/06-section-4-3-member-report.png
+CONSOLE_ERRORS_TOTAL=3 (expected HTTP 409 negative checks: 3) UNEXPECTED=0
+PREEXISTING_FAVICON_404=1 (http://localhost:5173/favicon.ico)
+PAGE_ERRORS=0
+SERVER_5XX=0
+E2E_SUITE_RESULT=PASS
+```
+
+**Danh sách ảnh chụp bằng chứng Playwright Chrome (đã commit trong repository):**
+
+1. Trang khởi tạo trên `init.sql` gốc (`TODAY=2026-12-22`, 20 phiếu) — `docs/evidence/playwright/01-initial-loans.png`
+   ![Initial loans](docs/evidence/playwright/01-initial-loans.png)
+2. Mục 4.1 — Lọc kết hợp `status=BORROWED`, TV#3 (`Pham Bao Ngoc`), `keyword=harry` (còn đúng phiếu `#10`) — `docs/evidence/playwright/02-section-4-1-search-filter.png`
+   ![Section 4.1 search and combined filter](docs/evidence/playwright/02-section-4-1-search-filter.png)
+3. Mục 4.1 — Nhận sách `#1` thành công (`Đang mượn`, giữ nguyên hạn `2027-01-05`) & chặn nhận `#2` chưa tới ngày (`409`) — `docs/evidence/playwright/03-section-4-1-pickup-and-limit.png`
+   ![Section 4.1 pickup and hold window check](docs/evidence/playwright/03-section-4-1-pickup-and-limit.png)
+4. Mục 4.2 — Modal lịch sử gia hạn phiếu `#6` (`2026-12-19 -> 2026-12-29`, `+7`, `15.000 VND`, `2026-12-22`) **vẫn còn nguyên sau khi tải lại trang (F5 reload)** — `docs/evidence/playwright/04-section-4-2-renew-history-reload.png`
+   ![Section 4.2 renewal history persisted after reload](docs/evidence/playwright/04-section-4-2-renew-history-reload.png)
+5. Mục 4.3 — Trả sách `#5` (`MINOR_DAMAGE`: `17.200 VND`, `-5 điểm`, TV#1 còn `35 điểm`), `#7` (`33.000 VND`, điểm sàn `0`), `#8` (chạm trần giá sách `79.000 VND`) — `docs/evidence/playwright/05-section-4-3-return-minor-damage.png`
+   ![Section 4.3 return and minor damage policy](docs/evidence/playwright/05-section-4-3-return-minor-damage.png)
+6. Mục 4.3 — Báo cáo theo thành viên khoảng `2026-12-01..2026-12-21` (4 dòng sắp xếp tăng dần theo `memberId`, TV#3 `Pham Bao Ngoc` tổng phạt `56.000 VND`) — `docs/evidence/playwright/06-section-4-3-member-report.png`
+   ![Section 4.3 member report](docs/evidence/playwright/06-section-4-3-member-report.png)
+
+**Kiểm tra tương tác trực tiếp trên trình duyệt (`http://localhost:5173`, `init.sql` gốc) & UI Probe:**
+- Trình duyệt tương tác đã thao tác trực tiếp toàn bộ luồng 4.1–4.3 (tìm `harry` → 6, ` Clean Code ` → 3, lọc kết hợp → `#10`, nhận `#1`, gia hạn `#6` +7 ngày → `15.000 VND` & reload vẫn còn nguyên lịch sử, trả `#5` `MINOR_DAMAGE` → `17.200 VND` / `-5 điểm` / TV#1 `35 điểm`, xem báo cáo `2026-12-01..2026-12-21` → TV#3 `56.000 VND`): tất cả đều PASS, không phát sinh lỗi runtime/JS Console hay lỗi API trên các thao tác hợp lệ.
 - `ui_qa_probe.py` (4 viewport `375 / 768 / 1280 / 1920px`): `totalDefects: 0`, `consoleErrors: 0`, `pageErrors: 0`, `failedRequests: 0`, `overflowViewports: 0`, `keyboardFocusMissingIndicator: 0`.
 - `unslop-anything/scripts/detect.js` trên `App.jsx` & `styles.css`: `findings: []` (0 lỗi).
 
@@ -299,14 +367,16 @@ HTTP_STATUS:400
 ## 6. Git, phạm vi sửa và build (mục 4.5)
 
 ```text
-=== git log --oneline (trước commit nộp submission.md) ===
+=== git log --oneline (trước commit cập nhật submission.md cuối cùng) ===
+d8df988 test(e2e): add reproducible Playwright Chrome verification suite and screenshots
+8c370e4 docs(submission): add agent diff critique, real test evidence, and git report
 d92f8c1 feat(returns-reports): add book return, minor damage policy, and member report
 df99ee6 feat(renewals): add loan renewal with late fine calculation and MySQL history
 3898f9a feat(loans): fix book search, add member filter and reservation pickup
 3f80051 docs: add project conventions (AGENTS.md), specification, and execution plan
 c4a5ab1 chore: initialize unmodified starter-kit baseline
 
-=== git diff --stat c4a5ab1 HEAD (trước commit nộp submission.md) ===
+=== git diff --stat c4a5ab1 HEAD (trước commit cập nhật submission.md cuối cùng) ===
  AGENTS.md                                          |  75 +++
  .../com/booknest/controller/LoanController.java    |  47 +-
  .../com/booknest/controller/ReportController.java  |  25 +
@@ -322,9 +392,17 @@ c4a5ab1 chore: initialize unmodified starter-kit baseline
  booknest-library/frontend/src/App.jsx              | 556 ++++++++++++++++++---
  booknest-library/frontend/src/api/loansApi.js      |  42 +-
  booknest-library/frontend/src/styles.css           | 398 ++++++++++++++-
+ docs/evidence/playwright/01-initial-loans.png      | Bin 0 -> 185118 bytes
+ .../playwright/02-section-4-1-search-filter.png    | Bin 0 -> 50369 bytes
+ .../playwright/03-section-4-1-pickup-and-limit.png | Bin 0 -> 85159 bytes
+ .../04-section-4-2-renew-history-reload.png        | Bin 0 -> 93373 bytes
+ .../05-section-4-3-return-minor-damage.png         | Bin 0 -> 195927 bytes
+ .../playwright/06-section-4-3-member-report.png    | Bin 0 -> 79906 bytes
  docs/plan.md                                       |  18 +
  docs/spec.md                                       | 183 +++++++
- 17 files changed, 2273 insertions(+), 93 deletions(-)
+ submission.md                                      | 313 +++++++++++-
+ tests/e2e/verify_booknest.py                       | 316 ++++++++++++
+ 25 files changed, 2880 insertions(+), 115 deletions(-)
 
 === Kiểm tra tệp bất biến & tệp nhạy cảm ===
 git diff c4a5ab1 HEAD -- booknest-library/database/init.sql sample-agent.diff -> rỗng (0 dòng thay đổi)
@@ -343,7 +421,7 @@ computing gzip size...
 dist/index.html                   0.42 kB │ gzip:  0.29 kB
 dist/assets/index-t5lnIe4U.css    5.02 kB │ gzip:  1.68 kB
 dist/assets/index-CgqZiSx4.js   156.83 kB │ gzip: 49.82 kB
-✓ built in 451ms
+✓ built in 468ms
 ```
 
-**Nhận xét phạm vi sửa:** Không có tệp nào bị sửa ngoài phạm vi đề bài; `booknest-library/database/init.sql`, `sample-agent.diff`, `booknest-library/backend/build.gradle` và `BOOKNEST_TODAY=2026-12-22` được giữ nguyên 100%, mọi thay đổi chỉ tập trung vào tài liệu quy trình (`AGENTS.md`, `docs/`, `submission.md`), nghiệp vụ mục 4.1–4.3 (Backend, JPA entity `renewal_histories`, React UI) và bộ test JUnit 5/MockMvc đi kèm.
+**Nhận xét phạm vi sửa:** Không có tệp nào bị sửa ngoài phạm vi đề bài; `booknest-library/database/init.sql`, `sample-agent.diff`, `booknest-library/backend/build.gradle` và `BOOKNEST_TODAY=2026-12-22` được giữ nguyên 100%, mọi thay đổi chỉ tập trung vào tài liệu quy trình (`AGENTS.md`, `docs/spec.md`, `docs/plan.md`, `submission.md`), nghiệp vụ mục 4.1–4.3 (Backend, JPA entity `renewal_histories`, React UI), bộ test JUnit 5/MockMvc và bộ kiểm chứng Playwright Chrome có thể chạy lại (`tests/e2e/verify_booknest.py` kèm 6 ảnh bằng chứng trong `docs/evidence/playwright/`).
