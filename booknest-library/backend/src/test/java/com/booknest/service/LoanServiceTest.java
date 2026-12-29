@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 import com.booknest.dto.CreateLoanRequest;
+import com.booknest.dto.MemberReportItem;
 import com.booknest.exception.ApiException;
 import com.booknest.model.Book;
 import com.booknest.model.Loan;
@@ -317,5 +318,165 @@ class LoanServiceTest {
 
     when(loanRepository.findById(999L)).thenReturn(Optional.empty());
     assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApiException.class, () -> loanService.renewLoan(999L, 2)).getStatus());
+  }
+
+  @Test
+  void calculateMinorDamageFee_appliesPercentFloorAndPriceCap() {
+    assertEquals(0, LoanService.calculateMinorDamageFee(0));
+    assertEquals(17_200, LoanService.calculateMinorDamageFee(86_000));
+    assertEquals(10_000, LoanService.calculateMinorDamageFee(45_000));
+    assertEquals(8_000, LoanService.calculateMinorDamageFee(8_000));
+    assertEquals(64_000, LoanService.calculateMinorDamageFee(320_000));
+  }
+
+  @Test
+  void returnLoan_goodCondition_updatesPointsFineAndPreventsReuse() {
+    Book alchemist = book(1L, "The Alchemist", 79_000, 3_000);
+    Book littlePrince = book(6L, "The Little Prince", 45_000, 3_000);
+    Book azkaban = book(7L, "Harry Potter and the Prisoner of Azkaban", 160_000, 5_000);
+    Member m5 = member(5L, "Vo Thanh Tam", 8);
+    Member m2 = member(2L, "Le Minh Khoa", 15);
+    Member m4 = member(4L, "Tran Duc Huy", 25);
+
+    Loan onTime = loan(20L, azkaban, m5, "2026-12-08", "2026-12-22", LoanStatus.BORROWED);
+    Loan late3 = loan(6L, azkaban, m2, "2026-12-05", "2026-12-19", LoanStatus.BORROWED);
+    Loan late22 = loan(8L, alchemist, m4, "2026-11-16", "2026-11-30", LoanStatus.BORROWED);
+
+    when(loanRepository.findById(20L)).thenReturn(Optional.of(onTime));
+    when(loanRepository.findById(6L)).thenReturn(Optional.of(late3));
+    when(loanRepository.findById(8L)).thenReturn(Optional.of(late22));
+    when(loanRepository.save(any(Loan.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(memberRepository.save(any(Member.class))).thenAnswer(inv -> inv.getArgument(0));
+
+    // On time -> +10 points, 0 fine
+    Loan r20 = loanService.returnLoan(20L, "GOOD");
+    assertEquals(LoanStatus.RETURNED, r20.getStatus());
+    assertEquals(0, r20.getLateFine());
+    assertEquals(0, r20.getDamageFee());
+    assertEquals(10, r20.getPointsChange());
+    assertEquals(18, m5.getPoints());
+    assertEquals(LocalDate.parse(TODAY), r20.getReturnedDate());
+
+    // After RETURNED, renew and pickup must return 409
+    assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> loanService.renewLoan(20L, 1)).getStatus());
+    assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> loanService.pickUpLoan(20L)).getStatus());
+
+    // Late 3 days -> 15000 fine, 0 points change
+    Loan r6 = loanService.returnLoan(6L, "GOOD");
+    assertEquals(15_000, r6.getLateFine());
+    assertEquals(0, r6.getPointsChange());
+    assertEquals(15, m2.getPoints());
+
+    // Late 22 days -> capped at book price 79000, -10 points
+    Loan r8 = loanService.returnLoan(8L, "GOOD");
+    assertEquals(79_000, r8.getLateFine());
+    assertEquals(-10, r8.getPointsChange());
+    assertEquals(15, m4.getPoints());
+
+    // Points floor at 0 when member has 8 points and is late 7 days
+    Member lowMember = member(50L, "Low Points", 8);
+    Loan late7 = loan(7L, littlePrince, lowMember, "2026-12-01", "2026-12-15", LoanStatus.BORROWED);
+    when(loanRepository.findById(7L)).thenReturn(Optional.of(late7));
+    Loan r7 = loanService.returnLoan(7L, "GOOD");
+    assertEquals(33_000, r7.getLateFine());
+    assertEquals(-8, r7.getPointsChange());
+    assertEquals(0, lowMember.getPoints());
+  }
+
+  @Test
+  void returnLoan_minorDamage_appliesSelfDecidedPolicyAndExceptions() {
+    Book friends = book(2L, "How to Win Friends", 86_000, 3_000);
+    Book littlePrince = book(6L, "The Little Prince", 45_000, 3_000);
+    Member m1 = member(1L, "Nguyen Thu Trang", 40);
+    Member m5 = member(5L, "Vo Thanh Tam", 8);
+    Loan earlyLoan = loan(5L, friends, m1, "2026-12-10", "2026-12-24", LoanStatus.BORROWED);
+    Loan lateLoan = loan(7L, littlePrince, m5, "2026-12-01", "2026-12-15", LoanStatus.BORROWED);
+
+    when(loanRepository.findById(5L)).thenReturn(Optional.of(earlyLoan));
+    when(loanRepository.findById(7L)).thenReturn(Optional.of(lateLoan));
+    when(loanRepository.save(any(Loan.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(memberRepository.save(any(Member.class))).thenAnswer(inv -> inv.getArgument(0));
+
+    // Case 1: 20% fee (17200), early return still gets -5 points (no +10)
+    Loan r5 = loanService.returnLoan(5L, "MINOR_DAMAGE");
+    assertEquals(0, r5.getLateFine());
+    assertEquals(17_200, r5.getDamageFee());
+    assertEquals(-5, r5.getPointsChange());
+    assertEquals(35, m1.getPoints());
+
+    // Case 2: 10000 floor fee, 7d late (33000), stacked -15 points floored at 0 (pointsChange = -8)
+    Loan r7 = loanService.returnLoan(7L, "MINOR_DAMAGE");
+    assertEquals(33_000, r7.getLateFine());
+    assertEquals(10_000, r7.getDamageFee());
+    assertEquals(-8, r7.getPointsChange());
+    assertEquals(0, m5.getPoints());
+
+    // Member already at 0 points stays at 0 with pointsChange = 0
+    Loan zeroLoan = loan(99L, friends, m5, "2026-12-10", "2026-12-24", LoanStatus.BORROWED);
+    when(loanRepository.findById(99L)).thenReturn(Optional.of(zeroLoan));
+    Loan r99 = loanService.returnLoan(99L, "MINOR_DAMAGE");
+    assertEquals(0, r99.getPointsChange());
+    assertEquals(0, m5.getPoints());
+  }
+
+  @Test
+  void returnLoan_rejectsInvalidConditionWrongStatusAndMissingLoan() {
+    for (String bad : List.of("", "minor_damage", "LOST", "__INVALID__")) {
+      assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.returnLoan(5L, bad)).getStatus());
+    }
+
+    Book b = book(1L, "Book", 80_000, 3_000);
+    Member m = member(1L, "Member", 10);
+    for (LoanStatus status : List.of(LoanStatus.RESERVED, LoanStatus.RETURNED, LoanStatus.CANCELLED)) {
+      Loan l = loan(1L, b, m, "2026-12-22", "2027-01-05", status);
+      when(loanRepository.findById(1L)).thenReturn(Optional.of(l));
+      assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> loanService.returnLoan(1L, "GOOD")).getStatus());
+    }
+
+    when(loanRepository.findById(999L)).thenReturn(Optional.empty());
+    assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApiException.class, () -> loanService.returnLoan(999L, "GOOD")).getStatus());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void getMemberReport_aggregatesExcludesDamageFeeAndValidatesDates() {
+    Book b = book(4L, "Sapiens", 240_000, 8_000);
+    Member m3 = member(3L, "Pham Bao Ngoc", 5);
+    Member m1 = member(1L, "Nguyen Thu Trang", 40);
+
+    Loan l17 = loan(17L, b, m3, "2026-11-10", "2026-12-03", LoanStatus.RETURNED);
+    l17.setRenewalFine(16_000);
+    l17.setLateFine(40_000);
+    l17.setDamageFee(20_000);
+    l17.setReturnedDate(LocalDate.parse("2026-12-07"));
+
+    Loan l16 = loan(16L, b, m1, "2026-11-28", "2026-12-12", LoanStatus.RETURNED);
+    l16.setRenewalFine(0);
+    l16.setLateFine(0);
+    l16.setDamageFee(17_200);
+    l16.setReturnedDate(LocalDate.parse("2026-12-12"));
+
+    when(loanRepository.findByStatusAndReturnedDateBetweenOrderByMemberIdAscIdAsc(
+        LoanStatus.RETURNED, LocalDate.parse("2026-12-01"), LocalDate.parse("2026-12-21")))
+        .thenReturn(List.of(l17, l16));
+
+    Map<String, Object> report = loanService.getMemberReport("2026-12-01", "2026-12-21");
+    List<MemberReportItem> items = (List<MemberReportItem>) report.get("items");
+    assertEquals(2, items.size());
+    // Sorted ascending by memberId (1 before 3)
+    assertEquals(1L, items.get(0).getMemberId());
+    assertEquals(1, items.get(0).getReturnedCount());
+    assertEquals(0, items.get(0).getLateCount());
+    assertEquals(0, items.get(0).getTotalFine());
+    assertEquals(3L, items.get(1).getMemberId());
+    assertEquals(1, items.get(1).getReturnedCount());
+    assertEquals(1, items.get(1).getLateCount());
+    assertEquals(56_000, items.get(1).getTotalFine());
+
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.getMemberReport(null, "2026-12-21")).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.getMemberReport("2026-12-01", null)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.getMemberReport("2026-02-29", "2026-12-21")).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.getMemberReport("2026-02-30", "2026-12-21")).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.getMemberReport("2026-12-25", "2026-12-20")).getStatus());
   }
 }

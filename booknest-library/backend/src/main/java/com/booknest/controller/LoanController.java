@@ -58,4 +58,19 @@ public class LoanController {
         : null;
     return loanService.renewLoan(id, extraDays);
   }
+
+  @PostMapping("/{id}/return")
+  public Map<String, Loan> returnLoan(
+      @PathVariable Long id,
+      @RequestBody(required = false) JsonNode body) {
+    String condition;
+    if (body == null || body.isNull() || !body.has("condition") || body.get("condition").isNull()) {
+      condition = LoanService.CONDITION_GOOD;
+    } else if (body.get("condition").isTextual()) {
+      condition = body.get("condition").asText();
+    } else {
+      condition = "__INVALID__";
+    }
+    return Map.of("loan", loanService.returnLoan(id, condition));
+  }
 }

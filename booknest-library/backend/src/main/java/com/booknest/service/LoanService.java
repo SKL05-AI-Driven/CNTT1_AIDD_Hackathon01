@@ -1,6 +1,7 @@
 package com.booknest.service;
 
 import com.booknest.dto.CreateLoanRequest;
+import com.booknest.dto.MemberReportItem;
 import com.booknest.exception.ApiException;
 import com.booknest.model.Book;
 import com.booknest.model.Loan;
@@ -14,9 +15,11 @@ import com.booknest.repository.RenewalHistoryRepository;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -32,6 +35,14 @@ public class LoanService {
   public static final int MAX_RENEWAL_COUNT = 2;
   public static final int MAX_EXTRA_DAYS = 7;
   public static final int MEMBER_RENEWAL_DAY_QUOTA = 10;
+  public static final int ON_TIME_RETURN_BONUS_POINTS = 10;
+  public static final int SEVERE_LATE_THRESHOLD_DAYS = 4;
+  public static final int SEVERE_LATE_PENALTY_POINTS = 10;
+  public static final int MINOR_DAMAGE_FEE_PERCENT = 20;
+  public static final int MINOR_DAMAGE_MIN_FEE = 10_000;
+  public static final int MINOR_DAMAGE_PENALTY_POINTS = 5;
+  public static final String CONDITION_GOOD = "GOOD";
+  public static final String CONDITION_MINOR_DAMAGE = "MINOR_DAMAGE";
   private static final List<LoanStatus> ACTIVE_STATUSES = List.of(LoanStatus.RESERVED, LoanStatus.BORROWED);
 
   private final LoanRepository loanRepository;
@@ -61,6 +72,15 @@ public class LoanService {
     long doubleDays = Math.max(lateDays - SINGLE_RATE_LATE_DAYS, 0);
     long rawFine = singleDays * dailyFine + doubleDays * 2L * dailyFine;
     return (int) Math.min(rawFine, bookPrice);
+  }
+
+  public static int calculateMinorDamageFee(int bookPrice) {
+    if (bookPrice <= 0) {
+      return 0;
+    }
+    long percentageFee = ((long) bookPrice * MINOR_DAMAGE_FEE_PERCENT) / 100L;
+    long flooredFee = Math.max(MINOR_DAMAGE_MIN_FEE, percentageFee);
+    return (int) Math.min(flooredFee, bookPrice);
   }
 
   public LocalDate getToday() {
@@ -197,6 +217,93 @@ public class LoanService {
 
     List<RenewalHistory> history = renewalHistoryRepository.findByLoanIdOrderByIdAsc(loanId);
     return Map.of("loan", saved, "fine", fine, "history", history);
+  }
+
+  @Transactional
+  public Loan returnLoan(Long loanId, String condition) {
+    if (!CONDITION_GOOD.equals(condition) && !CONDITION_MINOR_DAMAGE.equals(condition)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "condition must be GOOD or MINOR_DAMAGE");
+    }
+    Loan loan = findLoan(loanId);
+    if (loan.getStatus() != LoanStatus.BORROWED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BORROWED loans can be returned");
+    }
+
+    LocalDate today = getToday();
+    long lateDays = Math.max(ChronoUnit.DAYS.between(loan.getDueDate(), today), 0);
+    int lateFine = calculateLateFine(loan.getBook().getDailyFine(), loan.getBook().getPrice(), lateDays);
+    boolean isMinorDamage = CONDITION_MINOR_DAMAGE.equals(condition);
+    int damageFee = isMinorDamage ? calculateMinorDamageFee(loan.getBook().getPrice()) : 0;
+
+    int rawPointsDelta;
+    if (isMinorDamage) {
+      rawPointsDelta = lateDays >= SEVERE_LATE_THRESHOLD_DAYS
+          ? -(SEVERE_LATE_PENALTY_POINTS + MINOR_DAMAGE_PENALTY_POINTS)
+          : -MINOR_DAMAGE_PENALTY_POINTS;
+    } else if (lateDays == 0) {
+      rawPointsDelta = ON_TIME_RETURN_BONUS_POINTS;
+    } else if (lateDays < SEVERE_LATE_THRESHOLD_DAYS) {
+      rawPointsDelta = 0;
+    } else {
+      rawPointsDelta = -SEVERE_LATE_PENALTY_POINTS;
+    }
+
+    Member member = loan.getMember();
+    int currentPoints = member.getPoints();
+    int updatedPoints = Math.max(0, currentPoints + rawPointsDelta);
+    int actualPointsChange = updatedPoints - currentPoints;
+    member.setPoints(updatedPoints);
+    memberRepository.save(member);
+
+    loan.setLateFine(lateFine);
+    loan.setDamageFee(damageFee);
+    loan.setPointsChange(actualPointsChange);
+    loan.setReturnCondition(condition);
+    loan.setReturnedDate(today);
+    loan.setStatus(LoanStatus.RETURNED);
+    return loanRepository.save(loan);
+  }
+
+  public Map<String, Object> getMemberReport(String rawFrom, String rawTo) {
+    LocalDate from = parseStrictDate(rawFrom, "from");
+    LocalDate to = parseStrictDate(rawTo, "to");
+    if (from.isAfter(to)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "from date must not be after to date");
+    }
+
+    List<Loan> returnedLoans = loanRepository.findByStatusAndReturnedDateBetweenOrderByMemberIdAscIdAsc(
+        LoanStatus.RETURNED, from, to);
+
+    Map<Long, ReportAccumulator> grouped = new TreeMap<>();
+    for (Loan loan : returnedLoans) {
+      Long memberId = loan.getMember().getId();
+      ReportAccumulator acc = grouped.computeIfAbsent(
+          memberId, id -> new ReportAccumulator(id, loan.getMember().getFullName()));
+      acc.returnedCount++;
+      if (loan.getReturnedDate().isAfter(loan.getDueDate())) {
+        acc.lateCount++;
+      }
+      acc.totalFine += loan.getRenewalFine() + loan.getLateFine();
+    }
+
+    List<MemberReportItem> items = new ArrayList<>();
+    for (ReportAccumulator acc : grouped.values()) {
+      items.add(new MemberReportItem(acc.memberId, acc.fullName, acc.returnedCount, acc.lateCount, acc.totalFine));
+    }
+    return Map.of("from", from.toString(), "to", to.toString(), "items", items);
+  }
+
+  private static class ReportAccumulator {
+    final Long memberId;
+    final String fullName;
+    int returnedCount;
+    int lateCount;
+    int totalFine;
+
+    ReportAccumulator(Long memberId, String fullName) {
+      this.memberId = memberId;
+      this.fullName = fullName;
+    }
   }
 
   public Loan createLoan(CreateLoanRequest request) {

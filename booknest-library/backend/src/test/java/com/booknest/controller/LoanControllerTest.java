@@ -132,4 +132,34 @@ class LoanControllerTest {
         .andExpect(jsonPath("$.loan.id").value(6))
         .andExpect(jsonPath("$.history").isArray());
   }
+
+  @Test
+  void returnLoan_defaultsMissingConditionToGoodAndRejectsInvalidType() throws Exception {
+    Loan returned = new Loan();
+    returned.setId(20L);
+    returned.setStatus(LoanStatus.RETURNED);
+    returned.setReturnCondition("GOOD");
+    returned.setPointsChange(10);
+
+    when(loanService.returnLoan(20L, "GOOD")).thenReturn(returned);
+    when(loanService.returnLoan(20L, "__INVALID__"))
+        .thenThrow(new ApiException(HttpStatus.BAD_REQUEST, "condition must be GOOD or MINOR_DAMAGE"));
+
+    mockMvc.perform(post("/api/loans/20/return"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.loan.status").value("RETURNED"))
+        .andExpect(jsonPath("$.loan.pointsChange").value(10));
+
+    mockMvc.perform(post("/api/loans/20/return")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{}"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.loan.returnCondition").value("GOOD"));
+
+    mockMvc.perform(post("/api/loans/20/return")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{\"condition\":123}"))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.error").isNotEmpty());
+  }
 }
