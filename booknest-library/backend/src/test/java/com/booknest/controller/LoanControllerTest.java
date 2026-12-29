@@ -1,5 +1,7 @@
 package com.booknest.controller;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -14,11 +16,13 @@ import com.booknest.model.Member;
 import com.booknest.service.LoanService;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
 @WebMvcTest(LoanController.class)
@@ -76,5 +80,56 @@ class LoanControllerTest {
     mockMvc.perform(post("/api/loans/2/pickup"))
         .andExpect(status().isConflict())
         .andExpect(jsonPath("$.error").isNotEmpty());
+  }
+
+  @Test
+  void renewLoan_parsesStrictIntegerAndRejectsNonIntegers() throws Exception {
+    when(loanService.renewLoan(any(Long.class), isNull()))
+        .thenThrow(new ApiException(HttpStatus.BAD_REQUEST, "extraDays must be an integer from 1 to 7"));
+
+    for (String badJson : List.of(
+        "{\"extraDays\":2.5}",
+        "{\"extraDays\":3.0}",
+        "{\"extraDays\":\"3\"}",
+        "{\"extraDays\":\"abc\"}",
+        "{\"extraDays\":true}",
+        "{\"extraDays\":null}",
+        "{}")) {
+      mockMvc.perform(post("/api/loans/5/renew")
+              .contentType(MediaType.APPLICATION_JSON)
+              .content(badJson))
+          .andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.error").isNotEmpty());
+    }
+
+    mockMvc.perform(post("/api/loans/5/renew"))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.error").isNotEmpty());
+
+    Loan renewed = new Loan();
+    renewed.setId(5L);
+    renewed.setStatus(LoanStatus.BORROWED);
+    renewed.setDueDate(LocalDate.parse("2026-12-27"));
+    when(loanService.renewLoan(5L, 3)).thenReturn(Map.of("loan", renewed, "fine", 0, "history", List.of()));
+
+    mockMvc.perform(post("/api/loans/5/renew")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{\"extraDays\":3}"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.fine").value(0))
+        .andExpect(jsonPath("$.loan.dueDate").value("2026-12-27"));
+  }
+
+  @Test
+  void getLoanDetail_returnsLoanAndHistory() throws Exception {
+    Loan l = new Loan();
+    l.setId(6L);
+    l.setStatus(LoanStatus.BORROWED);
+    when(loanService.getLoanDetail(6L)).thenReturn(Map.of("loan", l, "history", List.of()));
+
+    mockMvc.perform(get("/api/loans/6"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.loan.id").value(6))
+        .andExpect(jsonPath("$.history").isArray());
   }
 }

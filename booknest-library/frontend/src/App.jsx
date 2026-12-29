@@ -3,9 +3,11 @@ import {
   createLoan,
   fetchBooks,
   fetchHealth,
+  fetchLoanDetail,
   fetchLoans,
   fetchMembers,
   pickUpLoan,
+  renewLoan,
 } from "./api/loansApi";
 
 const STATUS_LABELS = {
@@ -26,6 +28,9 @@ export default function App() {
   const [filters, setFilters] = useState({ status: "", keyword: "", memberId: "" });
   const [banner, setBanner] = useState(null);
   const [busyLoanId, setBusyLoanId] = useState(null);
+  const [renewTarget, setRenewTarget] = useState(null);
+  const [extraDays, setExtraDays] = useState("3");
+  const [historyState, setHistoryState] = useState(null);
 
   async function refreshList(nextFilters = filters) {
     try {
@@ -88,6 +93,36 @@ export default function App() {
         type: "ok",
         text: `Đã nhận sách cho phiếu #${data.loan.id}. Hạn trả giữ nguyên: ${data.loan.dueDate}`,
       });
+      await refreshList();
+    } catch (err) {
+      setBanner({ type: "err", text: err.message });
+    } finally {
+      setBusyLoanId(null);
+    }
+  }
+
+  async function handleOpenHistory(loanId) {
+    try {
+      const data = await fetchLoanDetail(loanId);
+      setHistoryState(data);
+    } catch (err) {
+      setBanner({ type: "err", text: err.message });
+    }
+  }
+
+  async function handleConfirmRenew(event) {
+    event.preventDefault();
+    if (!renewTarget) return;
+    setBusyLoanId(renewTarget.id);
+    try {
+      const parsedDays = Number(extraDays);
+      const data = await renewLoan(renewTarget.id, parsedDays);
+      setBanner({
+        type: "ok",
+        text: `Đã gia hạn phiếu #${data.loan.id} thêm ${parsedDays} ngày. Hạn trả mới: ${data.loan.dueDate} · Phạt gia hạn lần này: ${money(data.fine)}`,
+      });
+      setHistoryState({ loan: data.loan, history: data.history });
+      setRenewTarget(null);
       await refreshList();
     } catch (err) {
       setBanner({ type: "err", text: err.message });
@@ -185,6 +220,7 @@ export default function App() {
               <th>Thành viên</th>
               <th>Ngày mượn</th>
               <th>Hạn trả</th>
+              <th>Gia hạn</th>
               <th>Phạt</th>
               <th>Trạng thái</th>
               <th>Thao tác</th>
@@ -198,6 +234,7 @@ export default function App() {
                 <td>{loan.member?.fullName}</td>
                 <td>{loan.borrowDate}</td>
                 <td>{loan.dueDate}</td>
+                <td>{loan.renewalCount}/2 ({loan.renewedDays} ngày)</td>
                 <td>{money(loan.renewalFine + loan.lateFine)}</td>
                 <td>{STATUS_LABELS[loan.status] || loan.status}</td>
                 <td>
@@ -210,12 +247,112 @@ export default function App() {
                       Nhận sách
                     </button>
                   )}
+                  {loan.status === "BORROWED" && (
+                    <button
+                      type="button"
+                      disabled={busyLoanId === loan.id}
+                      onClick={() => {
+                        setRenewTarget(loan);
+                        setExtraDays("3");
+                      }}
+                    >
+                      Gia hạn
+                    </button>
+                  )}{" "}
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => handleOpenHistory(loan.id)}
+                  >
+                    Lịch sử
+                  </button>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+
+      {renewTarget && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="renew-title">
+          <div className="modal-panel">
+            <h3 id="renew-title">Gia hạn phiếu #{renewTarget.id}</h3>
+            <p className="meta">
+              {renewTarget.book?.title} · Hạn hiện tại: {renewTarget.dueDate} · Đã gia hạn: {renewTarget.renewalCount}/2 lần
+            </p>
+            <form onSubmit={handleConfirmRenew}>
+              <label>
+                Số ngày gia hạn (1–7){" "}
+                <input
+                  type="number"
+                  min="1"
+                  max="7"
+                  step="1"
+                  value={extraDays}
+                  onChange={(e) => setExtraDays(e.target.value)}
+                />
+              </label>
+              <div className="modal-actions">
+                <button type="button" className="secondary" onClick={() => setRenewTarget(null)}>
+                  Đóng
+                </button>
+                <button type="submit" disabled={busyLoanId === renewTarget.id}>
+                  Xác nhận gia hạn
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {historyState && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="history-title">
+          <div className="modal-panel modal-wide">
+            <h3 id="history-title">Lịch sử gia hạn phiếu #{historyState.loan.id}</h3>
+            <p className="meta">
+              {historyState.loan.book?.title} · {historyState.loan.member?.fullName} · Hạn hiện tại: {historyState.loan.dueDate}
+            </p>
+            {historyState.history.length === 0 ? (
+              <p className="meta">Chưa có bản ghi lịch sử gia hạn được lưu trong cơ sở dữ liệu.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Lần</th>
+                    <th>Hạn cũ</th>
+                    <th>Hạn mới</th>
+                    <th>Số ngày thêm</th>
+                    <th>Phạt</th>
+                    <th>Ngày thực hiện</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {historyState.history.map((entry, idx) => (
+                    <tr key={entry.id}>
+                      <td>{idx + 1}</td>
+                      <td>{entry.oldDueDate}</td>
+                      <td>{entry.newDueDate}</td>
+                      <td>+{entry.extraDays}</td>
+                      <td>{money(entry.fine)}</td>
+                      <td>{entry.renewedDate}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {historyState.loan.renewalCount > historyState.history.length && (
+              <p className="meta">
+                Lưu ý: Phiếu này có {historyState.loan.renewalCount} lần gia hạn từ dữ liệu khởi tạo mẫu trước khi lưu lịch sử chi tiết.
+              </p>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="secondary" onClick={() => setHistoryState(null)}>
+                Đóng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -10,15 +10,20 @@ import com.booknest.model.Book;
 import com.booknest.model.Loan;
 import com.booknest.model.LoanStatus;
 import com.booknest.model.Member;
+import com.booknest.model.RenewalHistory;
 import com.booknest.repository.BookRepository;
 import com.booknest.repository.LoanRepository;
 import com.booknest.repository.MemberRepository;
+import com.booknest.repository.RenewalHistoryRepository;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
@@ -36,11 +41,14 @@ class LoanServiceTest {
   @Mock
   private MemberRepository memberRepository;
 
+  @Mock
+  private RenewalHistoryRepository renewalHistoryRepository;
+
   private LoanService loanService;
 
   @BeforeEach
   void setUp() {
-    loanService = new LoanService(loanRepository, bookRepository, memberRepository, TODAY);
+    loanService = new LoanService(loanRepository, bookRepository, memberRepository, renewalHistoryRepository, TODAY);
   }
 
   private Book book(Long id, String title, int price, int dailyFine) {
@@ -171,5 +179,143 @@ class LoanServiceTest {
 
     ApiException ex = assertThrows(ApiException.class, () -> loanService.createLoan(req));
     assertEquals(HttpStatus.CONFLICT, ex.getStatus());
+  }
+
+  @Test
+  void calculateLateFine_appliesTieredRatesAndCapsAtBookPrice() {
+    assertEquals(0, LoanService.calculateLateFine(4_000, 100_000, 0));
+    assertEquals(15_000, LoanService.calculateLateFine(5_000, 160_000, 3));
+    assertEquals(28_000, LoanService.calculateLateFine(4_000, 100_000, 5));
+    assertEquals(79_000, LoanService.calculateLateFine(3_000, 79_000, 22));
+  }
+
+  @Test
+  void renewLoan_notOverdueAndDueToday_chargesZeroAndExtendsFromOldDueDate() {
+    Book b = book(2L, "How to Win Friends", 86_000, 3_000);
+    Member m = member(1L, "Member One", 40);
+    Loan futureDue = loan(5L, b, m, "2026-12-10", "2026-12-24", LoanStatus.BORROWED);
+    List<RenewalHistory> savedLogs = new ArrayList<>();
+
+    when(loanRepository.findById(5L)).thenReturn(Optional.of(futureDue));
+    when(loanRepository.findByMemberIdAndStatus(1L, LoanStatus.BORROWED)).thenReturn(List.of(futureDue));
+    when(loanRepository.save(any(Loan.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(renewalHistoryRepository.save(any(RenewalHistory.class))).thenAnswer(inv -> {
+      RenewalHistory h = inv.getArgument(0);
+      savedLogs.add(h);
+      return h;
+    });
+    when(renewalHistoryRepository.findByLoanIdOrderByIdAsc(5L)).thenAnswer(inv -> savedLogs);
+
+    Map<String, Object> result = loanService.renewLoan(5L, 3);
+    Loan updated = (Loan) result.get("loan");
+    assertEquals(0, result.get("fine"));
+    assertEquals(LocalDate.parse("2026-12-27"), updated.getDueDate());
+    assertEquals(1, updated.getRenewalCount());
+    assertEquals(3, updated.getRenewedDays());
+    assertEquals(0, updated.getRenewalFine());
+
+    assertEquals(1, savedLogs.size());
+    assertEquals(LocalDate.parse("2026-12-24"), savedLogs.get(0).getOldDueDate());
+    assertEquals(LocalDate.parse("2026-12-27"), savedLogs.get(0).getNewDueDate());
+    assertEquals(3, savedLogs.get(0).getExtraDays());
+    assertEquals(0, savedLogs.get(0).getFine());
+    assertEquals(LocalDate.parse(TODAY), savedLogs.get(0).getRenewedDate());
+
+    Loan dueToday = loan(20L, b, m, "2026-12-08", "2026-12-22", LoanStatus.BORROWED);
+    when(loanRepository.findById(20L)).thenReturn(Optional.of(dueToday));
+    Map<String, Object> todayRes = loanService.renewLoan(20L, 2);
+    assertEquals(0, todayRes.get("fine"));
+    assertEquals(LocalDate.parse("2026-12-24"), ((Loan) todayRes.get("loan")).getDueDate());
+  }
+
+  @Test
+  void renewLoan_overdue1To5Days_chargesCorrectlyAndExtendsFromToday() {
+    Book hp = book(7L, "Harry Potter", 160_000, 5_000);
+    Member m2 = member(2L, "Le Minh Khoa", 15);
+    Loan overdue3 = loan(6L, hp, m2, "2026-12-05", "2026-12-19", LoanStatus.BORROWED);
+
+    when(loanRepository.findById(6L)).thenReturn(Optional.of(overdue3));
+    when(loanRepository.findByMemberIdAndStatus(2L, LoanStatus.BORROWED)).thenReturn(List.of(overdue3));
+    when(loanRepository.save(any(Loan.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(renewalHistoryRepository.save(any(RenewalHistory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+    Map<String, Object> res3 = loanService.renewLoan(6L, 7);
+    assertEquals(15_000, res3.get("fine"));
+    assertEquals(LocalDate.parse("2026-12-29"), ((Loan) res3.get("loan")).getDueDate());
+
+    ArgumentCaptor<RenewalHistory> captor = ArgumentCaptor.forClass(RenewalHistory.class);
+    verify(renewalHistoryRepository).save(captor.capture());
+    assertEquals(LocalDate.parse("2026-12-19"), captor.getValue().getOldDueDate());
+    assertEquals(LocalDate.parse("2026-12-29"), captor.getValue().getNewDueDate());
+
+    // Overdue 4 days: 3 * 4000 + 1 * 8000 = 20000
+    Book cheap = book(9L, "Test Book 4d", 100_000, 4_000);
+    Loan overdue4 = loan(40L, cheap, m2, "2026-12-04", "2026-12-18", LoanStatus.BORROWED);
+    when(loanRepository.findById(40L)).thenReturn(Optional.of(overdue4));
+    Map<String, Object> res4 = loanService.renewLoan(40L, 2);
+    assertEquals(20_000, res4.get("fine"));
+    assertEquals(LocalDate.parse("2026-12-24"), ((Loan) res4.get("loan")).getDueDate());
+
+    // Overdue 5 days with book price cap: raw 3*4000 + 2*8000 = 28000, capped at 25000
+    Book capped = book(10L, "Capped Book 5d", 25_000, 4_000);
+    Loan overdue5 = loan(41L, capped, m2, "2026-12-03", "2026-12-17", LoanStatus.BORROWED);
+    when(loanRepository.findById(41L)).thenReturn(Optional.of(overdue5));
+    Map<String, Object> res5 = loanService.renewLoan(41L, 3);
+    assertEquals(25_000, res5.get("fine"));
+    assertEquals(LocalDate.parse("2026-12-25"), ((Loan) res5.get("loan")).getDueDate());
+  }
+
+  @Test
+  void renewLoan_allowsSecondRenewalAndExact10DayQuota_blocksThirdAndOverQuotaAndOverdue6() {
+    Book b = book(3L, "Harry Potter", 150_000, 5_000);
+    Member m3 = member(3L, "Pham Bao Ngoc", 5);
+    Loan l9 = loan(9L, b, m3, "2026-12-08", "2026-12-29", LoanStatus.BORROWED);
+    l9.setRenewalCount(2);
+    l9.setRenewedDays(7);
+    Loan l10 = loan(10L, b, m3, "2026-12-12", "2026-12-26", LoanStatus.BORROWED);
+    l10.setRenewalCount(1);
+    l10.setRenewedDays(0);
+
+    when(loanRepository.findById(9L)).thenReturn(Optional.of(l9));
+    when(loanRepository.findById(10L)).thenReturn(Optional.of(l10));
+    when(loanRepository.findByMemberIdAndStatus(3L, LoanStatus.BORROWED)).thenReturn(List.of(l9, l10));
+    when(loanRepository.save(any(Loan.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(renewalHistoryRepository.save(any(RenewalHistory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+    // 3rd renewal blocked
+    assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> loanService.renewLoan(9L, 1)).getStatus());
+
+    // 7 + 4 = 11 > 10 blocked
+    assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> loanService.renewLoan(10L, 4)).getStatus());
+
+    // 7 + 3 = 10 allowed on 2nd renewal (RETURNED loan #17 is excluded because query only returns BORROWED)
+    Map<String, Object> ok = loanService.renewLoan(10L, 3);
+    assertEquals(2, ((Loan) ok.get("loan")).getRenewalCount());
+    assertEquals(3, ((Loan) ok.get("loan")).getRenewedDays());
+    assertEquals(LocalDate.parse("2026-12-29"), ((Loan) ok.get("loan")).getDueDate());
+
+    // Overdue 6 days blocked
+    Loan overdue6 = loan(7L, b, m3, "2026-12-02", "2026-12-16", LoanStatus.BORROWED);
+    when(loanRepository.findById(7L)).thenReturn(Optional.of(overdue6));
+    assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> loanService.renewLoan(7L, 1)).getStatus());
+  }
+
+  @Test
+  void renewLoan_rejectsInvalidExtraDaysWrongStatusesAndMissingLoan() {
+    for (Integer bad : List.of(0, -1, 8)) {
+      assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.renewLoan(5L, bad)).getStatus());
+    }
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> loanService.renewLoan(5L, null)).getStatus());
+
+    Book b = book(1L, "Book", 80_000, 3_000);
+    Member m = member(1L, "Member", 10);
+    for (LoanStatus status : List.of(LoanStatus.RESERVED, LoanStatus.RETURNED, LoanStatus.CANCELLED)) {
+      Loan l = loan(1L, b, m, "2026-12-22", "2027-01-05", status);
+      when(loanRepository.findById(1L)).thenReturn(Optional.of(l));
+      assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> loanService.renewLoan(1L, 2)).getStatus());
+    }
+
+    when(loanRepository.findById(999L)).thenReturn(Optional.empty());
+    assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApiException.class, () -> loanService.renewLoan(999L, 2)).getStatus());
   }
 }
