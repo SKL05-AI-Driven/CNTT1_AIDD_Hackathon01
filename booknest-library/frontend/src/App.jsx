@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { createLoan, fetchBooks, fetchHealth, fetchLoans, fetchMembers } from "./api/loansApi";
-
-const INITIAL_FORM = {
-  memberId: "1",
-  bookId: "1",
-  borrowDate: "2026-12-24",
-};
+import {
+  createLoan,
+  fetchBooks,
+  fetchHealth,
+  fetchLoans,
+  fetchMembers,
+  pickUpLoan,
+} from "./api/loansApi";
 
 const STATUS_LABELS = {
   RESERVED: "Đã đặt",
@@ -21,9 +22,10 @@ export default function App() {
   const [books, setBooks] = useState([]);
   const [members, setMembers] = useState([]);
   const [loans, setLoans] = useState([]);
-  const [form, setForm] = useState(INITIAL_FORM);
-  const [filters, setFilters] = useState({ status: "", keyword: "" });
+  const [form, setForm] = useState({ memberId: "", bookId: "", borrowDate: "" });
+  const [filters, setFilters] = useState({ status: "", keyword: "", memberId: "" });
   const [banner, setBanner] = useState(null);
+  const [busyLoanId, setBusyLoanId] = useState(null);
 
   async function refreshList(nextFilters = filters) {
     try {
@@ -35,6 +37,11 @@ export default function App() {
       setToday(healthData.today);
       setLoans(loansData.loans);
       setMembers(membersData.members);
+      setForm((prev) => ({
+        memberId: prev.memberId || (membersData.members[0] ? String(membersData.members[0].id) : ""),
+        bookId: prev.bookId,
+        borrowDate: prev.borrowDate || healthData.today,
+      }));
     } catch (err) {
       setBanner({ type: "err", text: err.message });
     }
@@ -43,19 +50,49 @@ export default function App() {
   useEffect(() => {
     refreshList();
     fetchBooks()
-      .then((data) => setBooks(data.books))
+      .then((data) => {
+        setBooks(data.books);
+        setForm((prev) => ({
+          ...prev,
+          bookId: prev.bookId || (data.books[0] ? String(data.books[0].id) : ""),
+        }));
+      })
       .catch((err) => setBanner({ type: "err", text: err.message }));
   }, []);
 
   async function handleCreate(event) {
     event.preventDefault();
     try {
-      const data = await createLoan({ ...form, memberId: Number(form.memberId), bookId: Number(form.bookId) });
+      const data = await createLoan({
+        memberId: Number(form.memberId),
+        bookId: Number(form.bookId),
+        borrowDate: form.borrowDate,
+      });
       setBanner({ type: "ok", text: `Đã tạo phiếu mượn #${data.loan.id}, hạn trả ${data.loan.dueDate}` });
-      setForm(INITIAL_FORM);
+      setForm({
+        memberId: members[0] ? String(members[0].id) : "",
+        bookId: books[0] ? String(books[0].id) : "",
+        borrowDate: today !== "..." ? today : "",
+      });
       await refreshList();
     } catch (err) {
       setBanner({ type: "err", text: err.message });
+    }
+  }
+
+  async function handlePickUp(loanId) {
+    setBusyLoanId(loanId);
+    try {
+      const data = await pickUpLoan(loanId);
+      setBanner({
+        type: "ok",
+        text: `Đã nhận sách cho phiếu #${data.loan.id}. Hạn trả giữ nguyên: ${data.loan.dueDate}`,
+      });
+      await refreshList();
+    } catch (err) {
+      setBanner({ type: "err", text: err.message });
+    } finally {
+      setBusyLoanId(null);
     }
   }
 
@@ -70,19 +107,27 @@ export default function App() {
       <h1>BookNest</h1>
       <div className="meta">Quản lý mượn sách thư viện · Ngày hệ thống: {today}</div>
 
-      {banner && <div className={`banner ${banner.type}`}>{banner.text}</div>}
+      {banner && <div className={`banner ${banner.type}`} role="status">{banner.text}</div>}
 
       <div className="card">
         <h3>Tạo phiếu mượn (đặt giữ sách)</h3>
         <form className="form-grid" onSubmit={handleCreate}>
-          <select value={form.memberId} onChange={(e) => setForm({ ...form, memberId: e.target.value })}>
+          <select
+            aria-label="Thành viên tạo phiếu"
+            value={form.memberId}
+            onChange={(e) => setForm({ ...form, memberId: e.target.value })}
+          >
             {members.map((member) => (
               <option key={member.id} value={member.id}>
                 {member.fullName} ({member.points} điểm)
               </option>
             ))}
           </select>
-          <select value={form.bookId} onChange={(e) => setForm({ ...form, bookId: e.target.value })}>
+          <select
+            aria-label="Sách tạo phiếu"
+            value={form.bookId}
+            onChange={(e) => setForm({ ...form, bookId: e.target.value })}
+          >
             {books.map((book) => (
               <option key={book.id} value={book.id}>
                 {book.title}
@@ -90,7 +135,12 @@ export default function App() {
             ))}
           </select>
           <label>
-            Ngày hẹn lấy <input type="date" value={form.borrowDate} onChange={(e) => setForm({ ...form, borrowDate: e.target.value })} />
+            Ngày hẹn lấy{" "}
+            <input
+              type="date"
+              value={form.borrowDate}
+              onChange={(e) => setForm({ ...form, borrowDate: e.target.value })}
+            />
           </label>
           <button type="submit">Tạo phiếu</button>
         </form>
@@ -98,13 +148,30 @@ export default function App() {
 
       <div className="card">
         <div className="filter-row">
-          <select value={filters.status} onChange={(e) => changeFilter("status", e.target.value)}>
+          <select
+            aria-label="Lọc theo trạng thái"
+            value={filters.status}
+            onChange={(e) => changeFilter("status", e.target.value)}
+          >
             <option value="">Tất cả trạng thái</option>
             {Object.entries(STATUS_LABELS).map(([value, label]) => (
               <option key={value} value={value}>{label}</option>
             ))}
           </select>
+          <select
+            aria-label="Lọc theo thành viên"
+            value={filters.memberId}
+            onChange={(e) => changeFilter("memberId", e.target.value)}
+          >
+            <option value="">Tất cả thành viên</option>
+            {members.map((member) => (
+              <option key={member.id} value={member.id}>
+                {member.fullName} ({member.points} điểm)
+              </option>
+            ))}
+          </select>
           <input
+            aria-label="Tìm theo tên sách"
             placeholder="Tìm theo tên sách"
             value={filters.keyword}
             onChange={(e) => changeFilter("keyword", e.target.value)}
@@ -113,7 +180,14 @@ export default function App() {
         <table>
           <thead>
             <tr>
-              <th>ID</th><th>Sách</th><th>Thành viên</th><th>Ngày mượn</th><th>Hạn trả</th><th>Phạt</th><th>Trạng thái</th>
+              <th>ID</th>
+              <th>Sách</th>
+              <th>Thành viên</th>
+              <th>Ngày mượn</th>
+              <th>Hạn trả</th>
+              <th>Phạt</th>
+              <th>Trạng thái</th>
+              <th>Thao tác</th>
             </tr>
           </thead>
           <tbody>
@@ -126,6 +200,17 @@ export default function App() {
                 <td>{loan.dueDate}</td>
                 <td>{money(loan.renewalFine + loan.lateFine)}</td>
                 <td>{STATUS_LABELS[loan.status] || loan.status}</td>
+                <td>
+                  {loan.status === "RESERVED" && (
+                    <button
+                      type="button"
+                      disabled={busyLoanId === loan.id}
+                      onClick={() => handlePickUp(loan.id)}
+                    >
+                      Nhận sách
+                    </button>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
